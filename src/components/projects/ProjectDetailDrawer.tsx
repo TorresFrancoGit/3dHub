@@ -30,12 +30,13 @@ import { ProjectFilesTab } from './ProjectFilesTab';
 import { ProjectLinksTab } from './ProjectLinksTab';
 import { ProjectPrintLogTab } from './ProjectPrintLogTab';
 
-type DrawerTab = 'overview' | 'bom' | 'files' | 'log';
+export type DrawerTab = 'overview' | 'bom' | 'files' | 'log';
 
 interface ProjectDetailDrawerProps {
   item: ProjectEnriched;
   filaments: FilamentSpool[];
   printers: PrinterProfile[];
+  initialTab?: DrawerTab;
   onClose: () => void;
 }
 
@@ -43,10 +44,11 @@ export function ProjectDetailDrawer({
   item,
   filaments,
   printers,
+  initialTab = 'overview',
   onClose,
 }: ProjectDetailDrawerProps) {
   const { project, links, checklist, logs, files } = item;
-  const [activeTab, setActiveTab] = useState<DrawerTab>('overview');
+  const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
 
   const [title, setTitle] = useState(project.title);
   const [description, setDescription] = useState(project.description);

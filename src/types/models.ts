@@ -105,6 +105,8 @@ export interface GcodeMeta {
   filamentGrams?: number | null;
   layerHeight?: number | null;
   nozzleTemp?: number | null;
+  printerModel?: string | null;
+  nozzleDiameter?: number | null;
 }
 
 export interface ModelFile {

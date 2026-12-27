@@ -16,6 +16,8 @@ export function parseGcodeHeader(text: string): GcodeMeta {
     layerHeight: null,
     nozzleTemp: null,
     slicer: null,
+    printerModel: null,
+    nozzleDiameter: null,
   };
 
   const slicerMatch = combined.match(
@@ -72,6 +74,15 @@ export function parseGcodeHeader(text: string): GcodeMeta {
     combined.match(/;\s*nozzle temperature\s*=\s*([\d.]+)/i) ||
     combined.match(/M104\s+S([\d.]+)/i);
   if (nozzle) meta.nozzleTemp = Number(nozzle[1]);
+
+  const printerModelMatch =
+    combined.match(/;\s*printer_model\s*=\s*([^\r\n;]+)/i) ||
+    combined.match(/;\s*printer_settings_id\s*=\s*([^\r\n;]+)/i) ||
+    combined.match(/;\s*machine_name\s*=\s*([^\r\n;]+)/i);
+  if (printerModelMatch) meta.printerModel = printerModelMatch[1].trim();
+
+  const nozzleDiameterMatch = combined.match(/;\s*nozzle_diameter\s*=\s*([\d.]+)/i);
+  if (nozzleDiameterMatch) meta.nozzleDiameter = Number(nozzleDiameterMatch[1]);
 
   return meta;
 }

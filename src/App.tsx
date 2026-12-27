@@ -12,7 +12,7 @@ import { MultiPortalSearch } from './components/hub/MultiPortalSearch';
 import { ShortcutsPanel } from './components/hub/ShortcutsPanel';
 import { KanbanBoard } from './components/projects/KanbanBoard';
 import type { ProjectEnriched } from './components/projects/ProjectCard';
-import { ProjectDetailDrawer } from './components/projects/ProjectDetailDrawer';
+import { ProjectDetailDrawer, type DrawerTab } from './components/projects/ProjectDetailDrawer';
 import { ProjectFiltersBar, type ProjectFilters } from './components/projects/ProjectFiltersBar';
 import { ProjectGallery } from './components/projects/ProjectGallery';
 import { QuickCreateModal, type QuickCreateInitialData } from './components/projects/QuickCreateModal';
@@ -36,6 +36,7 @@ function AppShell() {
   const [viewMode, setViewMode] = useState<'kanban' | 'gallery'>('kanban');
   const [workshopTab, setWorkshopTab] = useState<WorkshopTab>('calculator');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [drawerInitialTab, setDrawerInitialTab] = useState<DrawerTab>('overview');
   const [createModalInitial, setCreateModalInitial] = useState<QuickCreateInitialData | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
@@ -170,6 +171,11 @@ function AppShell() {
     [enrichedProjects, selectedProjectId]
   );
 
+  const handleSelectProject = (projectId: string) => {
+    setDrawerInitialTab('overview');
+    setSelectedProjectId(projectId);
+  };
+
   const openQuickCreate = (initial: QuickCreateInitialData | null = null) => {
     setCreateModalInitial(initial);
     setCreateModalOpen(true);
@@ -258,14 +264,14 @@ function AppShell() {
                 <KanbanBoard
                   items={filteredProjects}
                   showPaused={filters.showPaused}
-                  onSelectProject={setSelectedProjectId}
+                  onSelectProject={handleSelectProject}
                   onStatusChange={handleStatusChange}
                   onCreateInStatus={(status) => openQuickCreate({ status })}
                 />
               ) : (
                 <ProjectGallery
                   items={filteredProjects}
-                  onSelectProject={setSelectedProjectId}
+                  onSelectProject={handleSelectProject}
                   onStatusChange={handleStatusChange}
                   onNewProject={() => openQuickCreate(null)}
                 />
@@ -325,8 +331,9 @@ function AppShell() {
           initial={createModalInitial}
           printers={printers}
           onClose={() => setCreateModalOpen(false)}
-          onCreated={(id) => {
+          onCreated={(id, options) => {
             setActiveSection('projects');
+            setDrawerInitialTab(options?.hasFiles ? 'files' : 'overview');
             setSelectedProjectId(id);
           }}
         />
@@ -338,6 +345,7 @@ function AppShell() {
           item={selectedProject}
           filaments={filaments}
           printers={printers}
+          initialTab={drawerInitialTab}
           onClose={() => setSelectedProjectId(null)}
         />
       )}

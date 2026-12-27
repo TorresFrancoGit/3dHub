@@ -13,10 +13,15 @@ import {
 } from 'lucide-react';
 import { db } from '../../db/database';
 import { triggerFileDownload } from '../../lib/backup';
-import { createId, formatBytes, formatDuration } from '../../lib/format';
-import { parseGcodeHeader } from '../../lib/gcodeParser';
+import { formatBytes, formatDuration } from '../../lib/format';
+import {
+  MODEL_FILE_ACCEPT,
+  WARN_MODEL_FILE_BYTES,
+  buildModelFileRecord,
+  detectModelFileFormat,
+} from '../../lib/modelFiles';
 import { useToast } from '../../hooks/useToast';
-import type { ModelDimensions, ModelFile, ModelFileFormat, PrinterProfile } from '../../types/models';
+import type { ModelDimensions, ModelFile, PrinterProfile } from '../../types/models';
 
 const ModelViewer3D = lazy(() =>
   import('../viewer/ModelViewer3D').then((m) => ({ default: m.ModelViewer3D }))
@@ -26,17 +31,6 @@ interface ProjectFilesTabProps {
   projectId: string;
   files: ModelFile[];
   printer?: PrinterProfile;
-}
-
-const WARN_FILE_BYTES = 50 * 1024 * 1024;
-
-function detectFormat(filename: string): ModelFileFormat | null {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith('.stl')) return 'stl';
-  if (lower.endsWith('.3mf')) return '3mf';
-  if (lower.endsWith('.gcode')) return 'gcode';
-  if (lower.endsWith('.cxprj')) return 'cxprj';
-  return null;
 }
 
 export function ProjectFilesTab({ projectId, files, printer }: ProjectFilesTabProps) {
@@ -57,7 +51,7 @@ export function ProjectFilesTab({ projectId, files, printer }: ProjectFilesTabPr
     let firstPreviewableId: string | null = null;
 
     for (const file of incoming) {
-      const format = detectFormat(file.name);
+      const format = detectModelFileFormat(file.name);
       if (!format) {
         showToast(
           `Formato no soportado (${file.name}). Usa .stl, .3mf, .cxprj o .gcode.`,
@@ -66,41 +60,20 @@ export function ProjectFilesTab({ projectId, files, printer }: ProjectFilesTabPr
         continue;
       }
 
-      if (file.size > WARN_FILE_BYTES) {
+      if (file.size > WARN_MODEL_FILE_BYTES) {
         showToast(
           `${file.name} pesa ${formatBytes(file.size)}. Archivos muy grandes pueden ir lentos en móvil.`,
           'warning'
         );
       }
 
-      let gcodeMeta;
-      if (format === 'gcode') {
-        try {
-          const headText = await file.slice(0, 64 * 1024).text();
-          const tailText =
-            file.size > 64 * 1024 ? await file.slice(file.size - 32 * 1024).text() : '';
-          gcodeMeta = parseGcodeHeader(`${headText}\n${tailText}`);
-        } catch {
-          // ignore gcode parse failures
-        }
-      }
-
-      const id = createId();
       const now = new Date().toISOString();
-      await db.modelFiles.add({
-        id,
-        projectId,
-        name: file.name,
-        format,
-        sizeBytes: file.size,
-        blob: file,
-        gcodeMeta,
-        createdAt: now,
-      });
+      const record = await buildModelFileRecord(projectId, file, format, now);
+      await db.modelFiles.add(record);
       await db.projects.update(projectId, { updatedAt: now });
 
       if ((format === 'stl' || format === '3mf') && !firstPreviewableId) {
-        firstPreviewableId = id;
+        firstPreviewableId = record.id;
       }
       addedCount++;
     }
@@ -183,7 +156,7 @@ export function ProjectFilesTab({ projectId, files, printer }: ProjectFilesTabPr
         <input
           type="file"
           multiple
-          accept=".stl,.3mf,.cxprj,.gcode"
+          accept={MODEL_FILE_ACCEPT}
           className="hidden"
           onChange={(e) => {
             if (e.target.files) processFiles(e.target.files);

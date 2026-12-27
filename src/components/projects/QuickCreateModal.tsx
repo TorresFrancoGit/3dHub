@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Clipboard, ImagePlus, Link2, Sparkles, Upload, X } from 'lucide-react';
+import { Box, Clipboard, FileCode2, ImagePlus, Link2, Sparkles, Upload, X } from 'lucide-react';
 import { db } from '../../db/database';
-import { compressImageToDataUrl, createId } from '../../lib/format';
+import { compressImageToDataUrl, createId, formatBytes } from '../../lib/format';
+import {
+  MODEL_FILE_ACCEPT,
+  WARN_MODEL_FILE_BYTES,
+  buildModelFileRecord,
+  detectModelFileFormat,
+  suggestTitleFromFilename,
+} from '../../lib/modelFiles';
 import { PLATFORM_META, normalizeLicense, parseModelUrl } from '../../lib/urlExtractor';
 import { useToast } from '../../hooks/useToast';
 import {
@@ -9,6 +16,7 @@ import {
   PRIORITIES,
   PROJECT_STATUSES,
   type MaterialType,
+  type ModelFileFormat,
   type PrinterProfile,
   type ProjectPriority,
   type ProjectStatus,
@@ -23,11 +31,17 @@ export interface QuickCreateInitialData {
   status?: ProjectStatus;
 }
 
+interface QueuedModelFile {
+  id: string;
+  file: File;
+  format: ModelFileFormat;
+}
+
 interface QuickCreateModalProps {
   initial?: QuickCreateInitialData | null;
   printers: PrinterProfile[];
   onClose: () => void;
-  onCreated: (projectId: string) => void;
+  onCreated: (projectId: string, options?: { hasFiles?: boolean }) => void;
 }
 
 export function QuickCreateModal({ initial, printers, onClose, onCreated }: QuickCreateModalProps) {
@@ -47,6 +61,9 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
   );
   const [coverDataUrl, setCoverDataUrl] = useState<string>('');
   const [coverUrlInput, setCoverUrlInput] = useState('');
+  const [coverUrlError, setCoverUrlError] = useState(false);
+  const [attachedFiles, setAttachedFiles] = useState<QueuedModelFile[]>([]);
+  const [fileDragActive, setFileDragActive] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const { showToast } = useToast();
@@ -77,6 +94,7 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
           try {
             const compressed = await compressImageToDataUrl(blob);
             setCoverDataUrl(compressed);
+            setCoverUrlError(false);
             showToast('Portada pegada desde el portapapeles.', 'success');
           } catch {
             showToast('No se pudo leer la imagen pegada.', 'error');
@@ -98,10 +116,53 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
     try {
       const compressed = await compressImageToDataUrl(file);
       setCoverDataUrl(compressed);
+      setCoverUrlError(false);
       showToast('Portada cargada y optimizada.', 'success');
     } catch {
       showToast('No se pudo procesar la imagen.', 'error');
     }
+  };
+
+  const handleAddModelFiles = (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const validEntries: QueuedModelFile[] = [];
+    for (const file of incoming) {
+      const format = detectModelFileFormat(file.name);
+      if (!format) {
+        showToast(
+          `Formato no soportado (${file.name}). Usa .stl, .3mf, .cxprj o .gcode.`,
+          'warning'
+        );
+        continue;
+      }
+      if (file.size > WARN_MODEL_FILE_BYTES) {
+        showToast(
+          `${file.name} pesa ${formatBytes(file.size)}. Archivos muy grandes pueden ir lentos en móvil.`,
+          'warning'
+        );
+      }
+      const alreadyAdded = attachedFiles.some(
+        (existing) => existing.file.name === file.name && existing.file.size === file.size
+      );
+      if (alreadyAdded) continue;
+
+      validEntries.push({ id: createId(), file, format });
+    }
+
+    if (validEntries.length === 0) return;
+
+    setAttachedFiles((prev) => [...prev, ...validEntries]);
+
+    if (!title.trim()) {
+      const suggested = suggestTitleFromFilename(validEntries[0].file.name);
+      if (suggested) setTitle(suggested);
+    }
+  };
+
+  const handleRemoveModelFile = (id: string) => {
+    setAttachedFiles((prev) => prev.filter((item) => item.id !== id));
   };
 
   const toggleMaterial = (mat: MaterialType) => {
@@ -112,9 +173,11 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanTitle = title.trim() || parsedUrl?.suggestedTitle || '';
+    const firstFileTitle =
+      attachedFiles.length > 0 ? suggestTitleFromFilename(attachedFiles[0].file.name) : '';
+    const cleanTitle = title.trim() || parsedUrl?.suggestedTitle || firstFileTitle;
     if (!cleanTitle) {
-      showToast('Ponle un título al proyecto o pega una URL de modelo.', 'warning');
+      showToast('Ponle un título al proyecto, pega una URL o adjunta un archivo 3D.', 'warning');
       return;
     }
 
@@ -127,9 +190,21 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
         .map((t) => t.trim().replace(/^#/, ''))
         .filter(Boolean);
 
-      const finalCover = coverDataUrl || coverUrlInput.trim() || undefined;
+      const finalCover =
+        coverDataUrl || (!coverUrlError && coverUrlInput.trim() ? coverUrlInput.trim() : undefined);
 
-      await db.transaction('rw', [db.projects, db.projectLinks], async () => {
+      // Build ModelFile records before the IndexedDB transaction (G-code parsing is async)
+      const modelFileRecords = await Promise.all(
+        attachedFiles.map((item) => buildModelFileRecord(projectId, item.file, item.format, now))
+      );
+
+      const firstGcodeMeta = modelFileRecords.find((f) => f.gcodeMeta)?.gcodeMeta;
+      const estimatedMinutes = firstGcodeMeta?.estimatedTimeSec
+        ? Math.max(1, Math.round(firstGcodeMeta.estimatedTimeSec / 60))
+        : undefined;
+      const estimatedGrams = firstGcodeMeta?.filamentGrams ?? undefined;
+
+      await db.transaction('rw', [db.projects, db.projectLinks, db.modelFiles], async () => {
         await db.projects.add({
           id: projectId,
           title: cleanTitle,
@@ -140,6 +215,8 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
           tags,
           materials,
           targetPrinterId: targetPrinterId || undefined,
+          estimatedMinutes,
+          estimatedGrams,
           designer: designer.trim() || undefined,
           license: license.trim() || undefined,
           createdAt: now,
@@ -156,10 +233,19 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
             createdAt: now,
           });
         }
+
+        if (modelFileRecords.length > 0) {
+          await db.modelFiles.bulkAdd(modelFileRecords);
+        }
       });
 
-      showToast(`Proyecto "${cleanTitle}" creado.`, 'success');
-      onCreated(projectId);
+      showToast(
+        modelFileRecords.length > 0
+          ? `Proyecto "${cleanTitle}" creado con ${modelFileRecords.length} ${modelFileRecords.length === 1 ? 'archivo 3D' : 'archivos 3D'}.`
+          : `Proyecto "${cleanTitle}" creado.`,
+        'success'
+      );
+      onCreated(projectId, { hasFiles: modelFileRecords.length > 0 });
       onClose();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Error al guardar el proyecto', 'error');
@@ -216,6 +302,90 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
             />
           </div>
 
+          {/* Local 3D files dropzone */}
+          <div>
+            <label className="flex items-center justify-between text-xs font-semibold text-ink-500 dark:text-ink-300 mb-1.5">
+              <span className="inline-flex items-center gap-1.5">
+                <Box className="h-3.5 w-3.5 text-brand-500" />
+                Archivos 3D locales (opcional)
+              </span>
+              <span className="text-[11px] font-normal text-ink-400">
+                .stl, .3mf, .cxprj, .gcode
+              </span>
+            </label>
+
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setFileDragActive(true);
+              }}
+              onDragLeave={() => setFileDragActive(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setFileDragActive(false);
+                if (e.dataTransfer.files?.length) {
+                  handleAddModelFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`flex items-center justify-center gap-2.5 rounded-xl border border-dashed px-3.5 py-3 text-center transition cursor-pointer ${
+                fileDragActive
+                  ? 'border-brand-500 bg-brand-500/10'
+                  : 'border-surface-200 dark:border-surface-700 hover:border-brand-500/60 bg-surface-50/70 dark:bg-surface-950/60'
+              }`}
+            >
+              <Upload className="h-4 w-4 text-brand-500 shrink-0" />
+              <span className="text-xs text-ink-500 dark:text-ink-300">
+                Arrastra tus archivos locales o <span className="font-semibold text-brand-500">haz clic para elegir</span>
+              </span>
+              <input
+                type="file"
+                multiple
+                accept={MODEL_FILE_ACCEPT}
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) handleAddModelFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+
+            {attachedFiles.length > 0 && (
+              <ul className="mt-2 space-y-1.5">
+                {attachedFiles.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-surface-200 dark:border-surface-700/80 bg-white dark:bg-surface-900 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {item.format === 'gcode' ? (
+                        <FileCode2 className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                      ) : (
+                        <Box className="h-3.5 w-3.5 text-brand-500 shrink-0" />
+                      )}
+                      <span className="truncate font-medium text-ink-800 dark:text-ink-100">
+                        {item.file.name}
+                      </span>
+                      <span className="rounded bg-surface-100 dark:bg-surface-800 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-ink-500 dark:text-ink-400 shrink-0">
+                        {item.format}
+                      </span>
+                      <span className="text-[11px] text-ink-400 shrink-0">
+                        {formatBytes(item.file.size)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveModelFile(item.id)}
+                      className="rounded p-0.5 text-ink-400 hover:text-rose-500 transition cursor-pointer shrink-0"
+                      title="Quitar archivo"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           {/* Title */}
           <div>
             <label className="block text-xs font-semibold text-ink-500 dark:text-ink-300 mb-1">
@@ -245,18 +415,25 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
 
             <div className="flex flex-col sm:flex-row gap-3 items-stretch">
               <div className="relative h-28 sm:w-40 shrink-0 rounded-xl border border-dashed border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-950 overflow-hidden flex items-center justify-center">
-                {coverDataUrl || coverUrlInput.trim() ? (
+                {coverDataUrl || (coverUrlInput.trim() && !coverUrlError) ? (
                   <>
                     <img
                       src={coverDataUrl || coverUrlInput.trim()}
                       alt="Vista previa"
                       className="h-full w-full object-cover"
+                      onLoad={() => setCoverUrlError(false)}
+                      onError={() => {
+                        if (!coverDataUrl && coverUrlInput.trim()) {
+                          setCoverUrlError(true);
+                        }
+                      }}
                     />
                     <button
                       type="button"
                       onClick={() => {
                         setCoverDataUrl('');
                         setCoverUrlInput('');
+                        setCoverUrlError(false);
                       }}
                       className="absolute top-1.5 right-1.5 rounded-full bg-black/70 text-white p-1 hover:bg-rose-500 cursor-pointer"
                       title="Quitar portada"
@@ -264,6 +441,13 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
                       <X className="h-3 w-3" />
                     </button>
                   </>
+                ) : coverUrlError ? (
+                  <div className="flex flex-col items-center justify-center gap-1 p-2 text-center text-[11px] text-rose-500">
+                    <span className="font-semibold">URL no válida</span>
+                    <span className="text-[10px] text-ink-400 leading-tight">
+                      No es una imagen directa
+                    </span>
+                  </div>
                 ) : (
                   <label className="flex flex-col items-center justify-center gap-1 text-xs text-ink-400 cursor-pointer p-2 text-center hover:text-brand-500 transition">
                     <Upload className="h-4 w-4" />
@@ -282,13 +466,24 @@ export function QuickCreateModal({ initial, printers, onClose, onCreated }: Quic
                 <input
                   type="url"
                   value={coverUrlInput}
-                  onChange={(e) => setCoverUrlInput(e.target.value)}
-                  placeholder="O pega la URL de una imagen..."
-                  className="input-field text-xs"
+                  onChange={(e) => {
+                    setCoverUrlInput(e.target.value);
+                    setCoverUrlError(false);
+                  }}
+                  placeholder="O pega la URL directa de una imagen (.jpg, .png, .webp)..."
+                  className={`input-field text-xs ${
+                    coverUrlError ? 'border-rose-500 focus:border-rose-500' : ''
+                  }`}
                 />
-                <p className="text-[11px] text-ink-400">
-                  Consejo: haz clic derecho → “Copiar imagen” en Printables o MakerWorld y presiona <kbd className="rounded bg-surface-200 dark:bg-surface-800 px-1 py-0.5 text-[10px]">Ctrl+V</kbd> aquí.
-                </p>
+                {coverUrlError ? (
+                  <p className="text-[11px] text-rose-500 leading-snug">
+                    Esta URL no devolvió una imagen válida (parece una página web o bloquea carga externa). Haz clic derecho en la foto → “Copiar dirección de imagen” o “Copiar imagen” y presiona <kbd className="rounded bg-surface-200 dark:bg-surface-800 px-1 py-0.5 text-[10px] text-ink-700 dark:text-ink-200">Ctrl+V</kbd>.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-ink-400">
+                    Consejo: haz clic derecho → “Copiar imagen” en Printables o MakerWorld y presiona <kbd className="rounded bg-surface-200 dark:bg-surface-800 px-1 py-0.5 text-[10px]">Ctrl+V</kbd> aquí.
+                  </p>
+                )}
               </div>
             </div>
           </div>
